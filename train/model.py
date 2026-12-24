@@ -39,23 +39,26 @@ def conv_bn_relu(cin, cout, kernel, stride=1, padding=0, groups=1):
 
 
 class InvertedBottleneck(nn.Module):
-    """MobileNetV2 expansion, depthwise filtering and linear projection.
-
-    Skip additions are deliberately omitted to keep Add out of the target graph.
-    """
+    """MobileNetV2 inverted residual with torchvision-compatible weight names."""
 
     def __init__(self, cin, cout, stride, expand):
         super().__init__()
         hidden = cin * expand
-        self.layers = nn.Sequential(
-            conv_bn_relu(cin, hidden, 1),
+        self.use_res_connect = stride == 1 and cin == cout
+        layers = []
+        if expand != 1:
+            layers.append(conv_bn_relu(cin, hidden, 1))
+        layers.extend((
             conv_bn_relu(hidden, hidden, 3, stride, 1, groups=hidden),
             nn.Conv2d(hidden, cout, 1, bias=False),
             nn.BatchNorm2d(cout),
-        )
+        ))
+        self.conv = nn.Sequential(*layers)
 
     def forward(self, x):
-        return self.layers(x)
+        if self.use_res_connect:
+            return x + self.conv(x)
+        return self.conv(x)
 
 
 class MobileNetV2DualHead(nn.Module):
@@ -63,12 +66,12 @@ class MobileNetV2DualHead(nn.Module):
         super().__init__()
         if num_classes < 2:
             raise ValueError("num_classes must include background and foreground")
-        layers = [conv_bn_relu(3, 16, 3, 2, 1)]
-        cin = 16
-        # (channels, first stride, expansion, blocks). Final expansion fits 600k.
-        for cout, stride, expand, count in (
-            (24, 2, 2, 2), (32, 2, 3, 2), (64, 2, 4, 3),
-            (96, 1, 4, 2), (128, 2, 3, 2),
+        layers = [conv_bn_relu(3, 32, 3, 2, 1)]
+        cin = 32
+        # (expansion, channels, blocks, first stride). 0..10 match torchvision.
+        for expand, cout, count, stride in (
+            (1, 16, 1, 1), (6, 24, 2, 2), (6, 32, 3, 2), (6, 64, 4, 2),
+            (3, 128, 2, 2),
         ):
             for block in range(count):
                 layers.append(InvertedBottleneck(cin, cout, stride if block == 0 else 1, expand))
@@ -90,6 +93,27 @@ class MobileNetV2DualHead(nn.Module):
         cls_logits = self.cls_head(torch.flatten(self.cls_spatial(features), 1))
         bbox_pred = self.reg_head(torch.flatten(self.reg_spatial(features), 1))
         return cls_logits, bbox_pred
+
+
+def load_imagenet_backbone(model):
+    """Load only the shared stem and blocks, including BN running statistics."""
+    try:
+        import torchvision.models as tvm
+
+        source = tvm.mobilenet_v2(weights=tvm.MobileNet_V2_Weights.IMAGENET1K_V1)
+        weights = source.features[:11].state_dict()
+        backbone = model.backbone[:11]
+        target = backbone.state_dict()
+        # Check the entire mapping before load_state_dict can copy any tensors.
+        if weights.keys() != target.keys() or any(weights[k].shape != target[k].shape for k in target):
+            raise ValueError("MobileNetV2 前 11 个模块的参数名或形状不匹配")
+        backbone.load_state_dict(weights, strict=True)
+    except Exception as error:
+        reason = " ".join(str(error).splitlines()) or type(error).__name__
+        print(f"[WARN] 未能加载 ImageNet 预训练骨干，回退为随机初始化: {reason}")
+        return False
+    print("[INFO] 已加载 ImageNet MobileNetV2 预训练骨干 (11/11 blocks)")
+    return True
 
 
 if __name__ == "__main__":

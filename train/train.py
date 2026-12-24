@@ -4,7 +4,9 @@ import argparse
 import csv
 import os
 import random
+import sys
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -13,11 +15,13 @@ from torch.utils.data import DataLoader, TensorDataset
 if __package__:
     from .dataset import DetectionDataset, preprocess
     from .loss import DualHeadDetectionLoss, paired_iou
-    from .model import DEFAULT_LABELS, IMAGE_SIZE, MobileNetV2DualHead, read_class_names
+    from .model import (DEFAULT_LABELS, IMAGE_SIZE, MobileNetV2DualHead, load_checkpoint,
+                        load_imagenet_backbone, read_class_names)
 else:
     from dataset import DetectionDataset, preprocess
     from loss import DualHeadDetectionLoss, paired_iou
-    from model import DEFAULT_LABELS, IMAGE_SIZE, MobileNetV2DualHead, read_class_names
+    from model import (DEFAULT_LABELS, IMAGE_SIZE, MobileNetV2DualHead, load_checkpoint,
+                       load_imagenet_backbone, read_class_names)
 
 DEVICES = ("auto", "musa", "cuda", "mps", "cpu")
 
@@ -116,10 +120,25 @@ def main():
     parser.add_argument("--save-dir", type=Path, default=Path("checkpoints"))
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction,
+                        help="加载 ImageNet 骨干，默认真实数据开启、合成测试关闭")
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--workers", type=int, help="加载进程数，macOS/合成测试默认 0，Windows 默认 2，Linux 默认 4")
+    parser.add_argument("--resume", type=Path, help="从已有检查点权重继续微调训练")
+    parser.add_argument("--export-dir", type=Path, help="训练后从 best.pt 导出 ONNX 和 ncnn")
     args = parser.parse_args()
     epochs = args.epochs if args.epochs is not None else (2 if args.synthetic_smoke else 50)
+    if args.pretrained is None:
+        args.pretrained = not args.synthetic_smoke
+    if args.workers is None:
+        if args.synthetic_smoke or sys.platform == "darwin":
+            args.workers = 0
+        else:
+            args.workers = 2 if os.name == "nt" else 4
     if epochs < 1 or args.batch_size < 1 or not 0 < args.lr < float("inf"):
         parser.error("epochs、batch-size、lr 必须是正数")
+    if args.workers < 0 or not 0 <= args.weight_decay < float("inf"):
+        parser.error("workers 和 weight-decay 必须是非负有限数")
     names = read_class_names(args.labels)
     device = select_device(args.device)
     random.seed(args.seed)
@@ -133,35 +152,58 @@ def main():
     else:
         train_set, val_set = (DetectionDataset(args.data_dir, split, args.img_size, len(names), args.seed)
                               for split in ("train", "val"))
-    print(f"device={device} train={len(train_set)} val={len(val_set)} classes={names}")
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True)
-    val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False)
-    model = MobileNetV2DualHead(len(names)).to(device)
+    print(f"device={device} train={len(train_set)} val={len(val_set)} workers={args.workers} classes={names}")
+    loader_options = dict(batch_size=args.batch_size, num_workers=args.workers)
+    train_loader = DataLoader(train_set, shuffle=True, **loader_options)
+    val_loader = DataLoader(val_set, shuffle=False, **loader_options)
+    model = MobileNetV2DualHead(len(names))
+    if args.resume is not None and args.resume.is_file():
+        resumed, ckpt_meta = load_checkpoint(args.resume, names)
+        model.load_state_dict(resumed.state_dict(), strict=True)
+        print(f"[INFO] 已从检查点恢复权重: {args.resume} (epoch={ckpt_meta.get('epoch')}, score={ckpt_meta.get('best_score', 0):.4f})")
+    elif args.pretrained:
+        load_imagenet_backbone(model)
+    model.to(device)
     criterion = DualHeadDetectionLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=args.lr * 0.02)
     args.save_dir.mkdir(parents=True, exist_ok=True)
     best_score = -1.0
     with (args.save_dir / "history.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["epoch", "train_loss", "train_acc", "train_iou", "val_loss", "val_acc",
-                         "val_iou", "score"])
+                         "val_iou", "score", "lr", "seconds"])
         for epoch in range(1, epochs + 1):
+            started = perf_counter()
+            lr = optimizer.param_groups[0]["lr"]
             train = run_epoch(model, train_loader, criterion, device, optimizer)
             val = run_epoch(model, val_loader, criterion, device)
+            scheduler.step()
+            elapsed = perf_counter() - started
             score = (val["acc"] + val["iou"]) / 2
             improved = score > best_score
             best_score = max(score, best_score)
-            writer.writerow([epoch, *train.values(), *val.values(), score])
+            writer.writerow([epoch, *train.values(), *val.values(), score, lr, elapsed])
             stream.flush()
             print(f"Epoch {epoch}/{epochs}", end=" ")
             for split, stats in (("train", train), ("val", val)):
                 print(split, " ".join(f"{k}={v:.4f}" for k, v in stats.items()), end="  ")
-            print(f"best_score={best_score:.4f}", flush=True)
+            print(f"best_score={best_score:.4f} lr={lr:.6g} time={elapsed:.2f}s", flush=True)
             state = dict(model_state_dict=model.state_dict(), num_classes=len(names),
                          img_size=args.img_size, class_names=names, epoch=epoch, best_score=best_score)
             save_checkpoint(args.save_dir / "last.pt", state)
             if improved:
                 save_checkpoint(args.save_dir / "best.pt", state)
+
+    if args.export_dir is not None:
+        if __package__:
+            from .export_ncnn import export_model
+        else:
+            from export_ncnn import export_model
+
+        best, checkpoint = load_checkpoint(args.save_dir / "best.pt", names)
+        print(f"[INFO] 导出 best.pt (epoch={checkpoint['epoch']})")
+        export_model(best, len(names), args.img_size, args.export_dir)
 
 
 if __name__ == "__main__":

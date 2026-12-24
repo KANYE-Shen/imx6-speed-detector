@@ -24,7 +24,8 @@ def read_image(path):
 
 def preprocess(image, img_size=192):
     rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    rgb = cv2.resize(rgb, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
+    if rgb.shape[0] != img_size or rgb.shape[1] != img_size:
+        rgb = cv2.resize(rgb, (img_size, img_size), interpolation=cv2.INTER_LINEAR)
     pixels = (rgb.astype(np.float32) / 255.0 - MEAN) / STD
     return torch.from_numpy(np.ascontiguousarray(pixels.transpose(2, 0, 1)))
 
@@ -138,7 +139,7 @@ def affine_box(box, scale, tx, ty, width, height):
     return np.concatenate(((lo + hi) / 2, size)).astype(np.float32)
 
 
-def augment(image, label, box):
+def augment(image, label, box, out_size=None):
     original, original_box = image, box
     box = box.copy()
     height, width = image.shape[:2]
@@ -147,44 +148,58 @@ def augment(image, label, box):
         if label > 0:
             box[0] = 1.0 - box[0]
     if random.random() < 0.7:
-        scale = random.uniform(0.9, 1.1)
+        scale = random.uniform(0.88, 1.12)
         tx, ty = random.uniform(-0.1, 0.1), random.uniform(-0.1, 0.1)
         if label > 0:
             box = affine_box(box, scale, tx, ty, width, height)
             if box is None:
-                return original, original_box
-        # OpenCV indexes pixel centers from zero. Boxes use image edges.
-        matrix = np.array([[scale, 0, (1-scale)*(width-1)/2 + tx*width],
-                           [0, scale, (1-scale)*(height-1)/2 + ty*height]], dtype=np.float32)
-        image = cv2.warpAffine(image, matrix, (width, height), borderValue=(114, 114, 114))
+                image, box = original, original_box.copy()
+            else:
+                matrix = np.array([[scale, 0, (1-scale)*(width-1)/2 + tx*width],
+                                   [0, scale, (1-scale)*(height-1)/2 + ty*height]], dtype=np.float32)
+                image = cv2.warpAffine(image, matrix, (width, height), borderValue=(114, 114, 114))
+        else:
+            matrix = np.array([[scale, 0, (1-scale)*(width-1)/2 + tx*width],
+                               [0, scale, (1-scale)*(height-1)/2 + ty*height]], dtype=np.float32)
+            image = cv2.warpAffine(image, matrix, (width, height), borderValue=(114, 114, 114))
+    if out_size is not None and (image.shape[0] != out_size or image.shape[1] != out_size):
+        image = cv2.resize(image, (out_size, out_size), interpolation=cv2.INTER_LINEAR)
     pixels = image.astype(np.float32)
     if random.random() < 0.8:
         gray = cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)[:, :, None]
         pixels = gray + (pixels - gray) * random.uniform(0.85, 1.15)
         pixels = (pixels - 127.5) * random.uniform(0.85, 1.15) + 127.5 + random.uniform(-15, 15)
-    if random.random() < 0.3:
-        pixels += np.random.normal(0, random.uniform(1, 4), pixels.shape).astype(np.float32)
+    if random.random() < 0.25:
+        pixels += np.random.normal(0, random.uniform(1, 3.5), pixels.shape).astype(np.float32)
     return np.clip(pixels, 0, 255).astype(np.uint8), box
 
 
 class DetectionDataset(Dataset):
-    def __init__(self, root, split="train", img_size=192, num_classes=4, seed=42, augment_train=True):
+    def __init__(self, root, split="train", img_size=192, num_classes=4, seed=42,
+                 augment_train=True, cache_in_ram=True):
         self.images = list_images(root, split, seed)
         if not self.images:
             raise ValueError(f"{root}: {split or '完整数据集'} 没有图像")
         self.img_size = img_size
         self.training = split == "train" and augment_train
         self.targets = [read_annotation(path, num_classes) for path in self.images]
+        self._cache = None
+        if cache_in_ram and split in ("train", "val") and len(self.images) <= 6000:
+            cache_side = int(img_size * 1.25) if self.training else img_size
+            self._cache = [
+                cv2.resize(read_image(p), (cache_side, cache_side), interpolation=cv2.INTER_LINEAR)
+                for p in self.images
+            ]
 
     def __len__(self):
         return len(self.images)
 
     def sample(self, index):
         """Also return the original BGR frame for overlay during evaluation."""
-        image = read_image(self.images[index])
+        image = self._cache[index].copy() if self._cache is not None else read_image(self.images[index])
         label, box = self.targets[index]
         if self.training:
-            image, box = augment(image, label, box)
+            image, box = augment(image, label, box, out_size=self.img_size)
         return image, label, box.copy()
 
     def __getitem__(self, index):

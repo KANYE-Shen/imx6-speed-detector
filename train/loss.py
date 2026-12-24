@@ -31,12 +31,12 @@ def paired_iou(pred, target, generalized=False, eps=1e-7):
 
 
 class DualHeadDetectionLoss(nn.Module):
-    def __init__(self, cls_weight=1.0, smooth_l1_weight=1.0, giou_weight=1.0):
+    def __init__(self, cls_weight=1.0, smooth_l1_weight=3.0, giou_weight=2.0, label_smoothing=0.05):
         super().__init__()
         self.cls_weight = cls_weight
         self.smooth_l1_weight = smooth_l1_weight
         self.giou_weight = giou_weight
-        self.classification = nn.CrossEntropyLoss()
+        self.classification = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
         self.regression = nn.SmoothL1Loss()
 
     def forward(self, cls_logits, bbox_pred, target_cls, target_bbox):

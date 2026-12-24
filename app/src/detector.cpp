@@ -28,7 +28,7 @@ std::vector<std::string> readLabels(const std::string& path)
             names.push_back(line.substr(first, line.find_last_not_of(" \t\r") - first + 1));
     }
     if (names.empty())
-        return {"背景", "魔方", "小车", "水杯"};
+        return {"背景", "水杯", "水瓶", "手机", "鼠标"};
     return names;
 }
 

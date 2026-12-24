@@ -21,7 +21,7 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 
-# 数据、训练和评估产物
+# 数据、训练和评估临时产物
 data/
 checkpoints/
 eval_results/
@@ -31,11 +31,12 @@ eval_results/
 *.avi
 *.mov
 
-# 仅在团队确认定版小模型后执行 git add -f models/model.param models/model.bin
-models/*.onnx
-models/*.bin
-models/*.param
+# models/ 下默认直接随仓库交付定版预训练模型与标签（开箱即用）
 !models/labels_zh.txt
+!models/model.param
+!models/model.bin
+!models/model.onnx
+!models/best.pt
 !assets/.gitkeep
 
 # 系统和编辑器

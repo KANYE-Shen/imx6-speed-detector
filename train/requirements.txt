@@ -3,4 +3,5 @@ torch>=2.0
 numpy>=1.23
 opencv-python>=4.7
 onnx>=1.14
-# onnx2ncnn is a separate native executable. Set ONNX2NCNN_BIN if outside PATH.
+# Optional: torchvision (ImageNet --pretrained warm-start), pnnx & ncnn (direct Python -> model.param/bin export).
+# onnx2ncnn is an alternative native executable. Set ONNX2NCNN_BIN if outside PATH.

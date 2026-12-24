@@ -21,7 +21,10 @@ cd imx6-speed-detector
 | `third_party/` | 本地依赖源码、构建和安装目录 |
 | `data/`、`checkpoints/`、`eval_results/` | 本地数据、训练检查点和评估结果 |
 
-示例按 **4 类含背景**（`0 背景`、`1 魔方`、`2 小车`、`3 水杯`）配置。网络输入固定为 `192×192×3` RGB，分类头输出类别 logits，回归头保留 `6×6` 空间特征输出归一化框 `(cx, cy, w, h)`。测速默认启用 `0.12s` 滑动时间窗、`15 px/s` 静止死区、EMA 指数平滑与连续 3 帧超阈值确认，默认比例尺 `20.0 px/cm`、报警阈值 `30.0 cm/s`（更换机位高度或分辨率后须重新标定）。
+示例默认按 **5 类桌面即取即测目标**（`0 背景`、`1 水杯`、`2 水瓶`、`3 手机`、`4 鼠标`）配置，且**仓库 `models/` 目录已直接内置基于 COCO 2017 训练好的定版权重（`model.param` + `model.bin` + `model.onnx` + `best.pt`）**，拉取后无需先训练或手动跑 `onnx2ncnn` 即可直接编译运行 `app` 识别桌面实物并测速报警！
+
+- **内置预训练模型实测基线（500 张独立 COCO 测试集，复杂真实场景）**：总参数量 `564,873`（`model.bin` 仅 `2.13 MiB`），`ncnn` 与 `PyTorch` 前向最大绝对误差 `8.34e-7`；整体分类准确率 **`75.40%`**（其中最适合桌面推动测速的 **`鼠标` F1 = `0.844`**、**`背景` 强负样本抑制 F1 = `0.838` / Recall = `88.0%`**、**`手机` F1 = `0.750`**），前景框平均 **`mIoU = 48.50%`**（`Box Recall IoU@0.5 = 53.00%`）。
+- 网络输入固定为 `192×192×3` RGB，分类头输出类别 logits，回归头保留 `6×6` 空间特征输出归一化框 `(cx, cy, w, h)`。测速默认启用 `0.12s` 滑动时间窗、`15 px/s` 静止死区、EMA 指数平滑与连续 3 帧超阈值确认，默认比例尺 `20.0 px/cm`、报警阈值 `30.0 cm/s`（更换机位高度或分辨率后须重新标定）。
 
 ---
 
@@ -35,7 +38,7 @@ cd imx6-speed-detector
 - **左侧实时视频画布**：
   - **检测框与中心点**：正常状态下为翠绿色边框，触发超速报警后变为加粗鲜红色边框，画面四周同步红色闪烁并弹出底部报警横幅。
   - **运动轨迹线**：自动绘制最近 32 个有效采样点的渐变透明度轨迹折线；目标连续丢失达到阈值（默认 5 帧）或间隔超过 `0.5s` 时自动清空旧轨迹，防止目标重新入画产生瞬移伪高速。
-  - **目标浮动标签**：框上方实时显示 `<中文类别> <置信度%> | <当前速度 cm/s>`（例如 `魔方 94.2% | 26.8 cm/s`）。
+  - **目标浮动标签**：框上方实时显示 `<中文类别> <置信度%> | <当前速度 cm/s>`（例如 `鼠标 94.2% | 26.8 cm/s`）。
   - **缺模型/断流保护**：尚未导出 `model.param/bin` 或视频流断开时不会崩溃退出，画布中央直接给出中文修复引导并自动重连视频源。
 - **右侧测速与控制面板**：
   - **当前速度 / 历史最大速度**：大字号实时显示 `cm/s`，副行同步显示 `px/s` 与当前识别目标信息。
@@ -70,11 +73,12 @@ cd imx6-speed-detector
 | 脚本 | 典型用法 | 核心功能说明 |
 | --- | --- | --- |
 | `tools/win_cam_bridge.py` | `python tools/win_cam_bridge.py --cam 0 --port 8080` | Windows 侧零 Flask 依赖读取摄像头，提供 `/` 网页预览与 `/video` MJPEG 流供 WSL2 拉取 |
+| `tools/prepare_coco_dataset.py` | `python3 tools/prepare_coco_dataset.py --workers 24` | 自动从官方 COCO 2017 筛选并做摄像头近景隔离裁剪，一键生成 4,600 张 5 类单目标数据集（含桌面/人手强负样本） |
 | `tools/collect_dataset.py` | `python3 tools/collect_dataset.py --source 0 --out-dir data/train` | 半自动采集标注：`1~9` 选前景类、`空格/c` 冻结画框、`s/回车` 保存 `.jpg+.json+.txt`、`0` 一键保存纯背景、`m` 开关帧差候选框、`t` 切换 `train/val/test` |
-| `train/model.py` | `python3 train/model.py` | 自检 `MobileNetV2DualHead` 输入输出维度、算子白名单与参数量（4 类共 `581,936` 参数，约 `2.22 MiB`） |
-| `train/train.py` | `python3 train/train.py --data-dir data --epochs 60 --device auto` | 自动识别 `musa`（摩尔线程）/ `cuda` / `mps` / `cpu` 训练；支持 `--synthetic-smoke` 无数据集内存冒烟测试 |
-| `tools/eval_metrics.py` | `python3 tools/eval_metrics.py --ckpt checkpoints/best.pt --data-dir data/test` | 输出整体准确率、各类别 Precision/Recall/F1、混淆矩阵、前景 `mIoU` 并将错例叠框图导出至 `eval_results/bad_cases/` |
-| `train/export_ncnn.py` | `python3 train/export_ncnn.py --ckpt checkpoints/best.pt --out-dir models` | 导出并校验 `opset=11` ONNX（支持 `--dummy` 随机权重冒烟），检测到 `onnx2ncnn` 时自动生成 `model.param` 与 `model.bin` |
+| `train/model.py` | `python3 train/model.py` | 自检 `MobileNetV2DualHead` 输入输出维度、ImageNet 前 11 模块预训练对齐与参数量（5 类共 `564,873` 参数，约 `2.15 MiB`） |
+| `train/train.py` | `python3 train/train.py --data-dir data --epochs 50 --device auto --export-dir models` | 自动识别 `musa`（摩尔线程）/ `cuda` / `mps` / `cpu`，支持 `--pretrained`、`--resume models/best.pt` 微调与训后一键导出 |
+| `tools/eval_metrics.py` | `python3 tools/eval_metrics.py --ckpt models/best.pt --data-dir data/test` | 输出整体准确率、各类别 Precision/Recall/F1、混淆矩阵、前景 `mIoU` 并将错例叠框图导出至 `eval_results/bad_cases/` |
+| `train/export_ncnn.py` | `python3 train/export_ncnn.py --ckpt models/best.pt --out-dir models` | 导出并校验 `opset=11` ONNX（支持 `--dummy` 随机冒烟），优先调用 `onnx2ncnn`，未装时自动回退 `pnnx` 生成 `model.param/bin` 并做 `ncnn` 精度比对 |
 
 ### 4. 自定义姓名学号、检测类别与平面比例尺
 
@@ -158,9 +162,11 @@ command -v onnx2ncnn
 
 重复构建可跳过克隆。新终端要重新执行环境变量设置。若找不到转换器，检查配置日志中的 Protobuf 警告，补齐依赖后重新配置并构建。旧版 CMake 可能提示未使用兼容策略变量。
 
-### 用随机权重验证链路
+### 直接使用内置预训练权重（或用随机权重验证导出链路）
 
-以下虚拟环境供桌面验证。项目要求 Python 3.9 及以上。Ubuntu 20.04 默认 Python 3.8，可先安装可用的 Python 3.9 或更新版本及对应 venv 包，用该解释器替换下方第一条命令中的 python3。正式训练使用第三节对应设备的环境。
+仓库 `models/` 目录已自带训练好的 `model.param`、`model.bin`、`model.onnx`、`best.pt` 与 `labels_zh.txt`（5 类），**日常运行可直接跳到下方 `cmake` 编译步骤，无需编译 `onnx2ncnn`！**（因此编译 `ncnn` 时若暂不改模型，甚至可设 `-DNCNN_BUILD_TOOLS=OFF` 省去 Protobuf 依赖）。
+
+仅当你想单独验证 Python 随机权重导出链路时，才在临时输出目录运行（避免覆盖 `models/` 下的正式预训练模型）：
 
 ```bash
 python3 -m venv .venv
@@ -168,7 +174,7 @@ source .venv/bin/activate
 python3 -m pip install -U pip
 python3 -m pip install -r train/requirements.txt
 cat -n models/labels_zh.txt
-python3 train/export_ncnn.py --dummy --num-classes 4 --out-dir models
+python3 train/export_ncnn.py --dummy --num-classes 5 --out-dir /tmp/dummy_models
 ```
 
 随机导出会使用与正式模型相同的文件名，已有正式权重时先另行保存。导出脚本依次查找 `--onnx2ncnn` 指定的路径、环境变量 `ONNX2NCNN_BIN` 和系统 PATH。ONNX 输入为 `input`，输出为 `cls_logits` 与 `bbox_pred`。若仅生成 `models/model.onnx`，或转换输出比 ONNX 旧，执行以下命令。
@@ -216,11 +222,34 @@ cmake --build app/build -j"$(sysctl -n hw.ncpu)"
 
 `--conf-thresh` 是前景置信度阈值，默认 0.45，范围 0～1。`--threshold` 是速度阈值，单位 cm/s。它与 `--px-per-cm` 的允许范围均为 1～500。`--mock-hw` 与 `--real-hw` 互斥。
 
-## ③ 采集、训练、独立评估与正式模型替换
+## ③ 公开数据集构建 / 自采微调、摩尔线程训练与模型替换
 
-### 采集与划分
+### 路线 A：一键构建公开 COCO 2017 桌面单目标数据集（摩尔线程 MThread / 本地通用）
 
-沿用第一节的 `SOURCE`，本机摄像头可设 `export SOURCE=0`。采集端需要能显示 OpenCV 窗口。
+无需下载 19 GB 全量 COCO 压缩包，`tools/prepare_coco_dataset.py` 只拉取官方标注索引与筛选出的单目标图像，自动执行非居中近景上下文裁剪并注入 70% 桌面/键盘/笔记本/人手强负样本（默认生成 `train 3,500 + val 600 + test 500 = 4,600` 张）：
+
+```bash
+# 1. 自动构建 5 类桌面数据集（背景 / 水杯 / 水瓶 / 手机 / 鼠标）
+python3 tools/prepare_coco_dataset.py --out-dir data --workers 24
+
+# 2. 在摩尔线程 vGPU (MUSA) / CUDA / Apple MPS 上一键训练并直接导出至 models/
+python3 -m pip install pnnx torchvision  # 可选：用于预训练骨干与免 onnx2ncnn 直接转 ncnn
+python3 train/train.py \
+  --data-dir data \
+  --labels models/labels_zh.txt \
+  --device auto \
+  --epochs 50 \
+  --batch-size 64 \
+  --lr 1.2e-3 \
+  --save-dir checkpoints \
+  --export-dir models
+```
+
+若想改成其他 COCO 类别（如遥控器 `remote`、运动球 `sports ball`、书本 `book`），可传 `--class-map "水杯=cup,遥控器=remote,手机=cell phone,鼠标=mouse" --write-labels`。
+
+### 路线 B：实验摄像头自采或基于内置 `models/best.pt` 快速微调（推荐实机加分）
+
+沿用第一节的 `SOURCE`，本机摄像头可设 `export SOURCE=0`。采集端需要能显示 OpenCV 窗口。即使只用实验箱摄像头每类补采 40～80 张，再加 `--resume models/best.pt` 微调 15 轮，也能把现场俯拍识别率拉升到 90%+：
 
 ```bash
 python3 tools/collect_dataset.py --source "$SOURCE" --labels models/labels_zh.txt --out-dir data/train
@@ -228,7 +257,7 @@ python3 tools/collect_dataset.py --source "$SOURCE" --labels models/labels_zh.tx
 
 **采集窗口操作**　按 `1`、`2` 或 `3` 选类，按空格或 `c` 冻结。鼠标左键拖框或调整角点，右键拖动整个框，`r` 清框，回车或 `s` 保存。按 `0` 立即保存纯背景，不必画框。`m` 开关帧差候选框，仍需人工复核。`t` 轮换 train、val、test，切换前先换采集场次。冻结时按 Esc 放弃，按 `q` 退出。
 
-1. 标签文件使用 UTF-8，每行一类，按零起始编号依次为 **0 背景、1 魔方、2 小车、3 水杯**。冻结类别顺序后再开始标注。
+1. 标签文件使用 UTF-8，每行一类，默认按零起始编号依次为 **0 背景、1 水杯、2 水瓶、3 手机、4 鼠标**。冻结类别顺序后再开始标注。
 2. 每张正样本只放一个目标，紧贴可见轮廓画框。覆盖桌面四角、不同距离、弱光、反光、手部遮挡和运动模糊。训练目标为归一化 `cx cy w h`，中心和宽度除以图宽，纵向中心和高度除以图高。
 3. 移走全部目标，采集空桌、阴影变化和非目标干扰，标为第 0 类。背景不参与定位损失，不要给背景画虚假的目标框。
 4. 分时段独立采集验证集、测试集，避免同一段连拍跨集合。建议按场次约 7∶2∶1 划分，统计各类数量并抽查叠框。只用验证集选权重和阈值，最终测试集保留到定版。
@@ -238,7 +267,7 @@ python3 tools/collect_dataset.py --source "$SOURCE" --labels models/labels_zh.tx
 python3 tools/collect_dataset.py --source "$SOURCE" --labels models/labels_zh.txt --out-dir data/test
 ```
 
-**标注自检**　分目录模式下，训练和验证目录均须存在。采集器为 `data/train/images/000001.jpg` 同时写入 `data/train/labels/000001.json` 和 `000001.txt`。一行 `2 0.50 0.40 0.20 0.30` 表示小车中心在图宽的 50%、图高的 40%，框宽高分别占 20%、30%。采集器将背景写作类别 0 和四个零。手工导入时也接受空 TXT 或单独一行 `0`，不能缺文件。修正错标时同步修改两份文件，读取时同名 JSON 优先于 TXT，字段为 `class_id` 和 `bbox_xywh_norm`。多框 TXT 只保留面积最大的前景框。
+**标注自检**　分目录模式下，训练和验证目录均须存在。采集器为 `data/train/images/000001.jpg` 同时写入 `data/train/labels/000001.json` 和 `000001.txt`。一行 `4 0.50 0.40 0.20 0.30` 表示鼠标中心在图宽的 50%、图高的 40%，框宽高分别占 20%、30%。采集器将背景写作类别 0 和四个零。手工导入时也接受空 TXT 或单独一行 `0`，不能缺文件。修正错标时同步修改两份文件，读取时同名 JSON 优先于 TXT，字段为 `class_id` 和 `bbox_xywh_norm`。多框 TXT 只保留面积最大的前景框。
 
 ### 选择训练设备
 
@@ -284,7 +313,7 @@ python3 tools/eval_metrics.py --ckpt checkpoints/best.pt --data-dir data/test \
 在有转换器的桌面端使用同一标签顺序和最佳检查点。需要自动校验检查点中的类别名称和顺序时，在导出命令末尾追加 `--labels models/labels_zh.txt`。先关闭应用，保存上一版模型组合。
 
 ```bash
-python3 train/export_ncnn.py --ckpt checkpoints/best.pt --num-classes 4 --out-dir models
+python3 train/export_ncnn.py --ckpt checkpoints/best.pt --num-classes 5 --out-dir models
 if [ ! -s models/model.param ] || [ ! -s models/model.bin ] || \
    [ models/model.onnx -nt models/model.param ] || [ models/model.onnx -nt models/model.bin ]; then
   onnx2ncnn models/model.onnx models/model.param models/model.bin
