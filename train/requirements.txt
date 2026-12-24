@@ -1,0 +1,6 @@
+# Python >= 3.9. Use the vendor-matched torch and torch_musa wheels on MUSA.
+torch>=2.0
+numpy>=1.23
+opencv-python>=4.7
+onnx>=1.14
+# onnx2ncnn is a separate native executable. Set ONNX2NCNN_BIN if outside PATH.

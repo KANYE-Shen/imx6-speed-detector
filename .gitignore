@@ -1,0 +1,45 @@
+# C++ 与 CMake
+app/build/
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.exe
+imx6_speed_detector
+
+# 第三方源码和本地安装目录
+third_party/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 数据、训练和评估产物
+data/
+checkpoints/
+eval_results/
+*.pt
+*.pth
+*.mp4
+*.avi
+*.mov
+
+# 仅在团队确认定版小模型后执行 git add -f models/model.param models/model.bin
+models/*.onnx
+models/*.bin
+models/*.param
+!models/labels_zh.txt
+!assets/.gitkeep
+
+# 系统和编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
