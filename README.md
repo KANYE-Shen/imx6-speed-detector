@@ -1,8 +1,15 @@
-# i.MX6 桌面目标识别与超速报警
+# imx6-speed-detector：i.MX6 嵌入式视觉目标识别与超速报警系统
 
-固定相机俯拍桌面，识别画面中的单个主要目标，利用检测框中心随时间的位移估算平面速度。Qt5 窗口显示中文类别、检测框、速度和报警状态。桌面端用模拟外设调试，i.MX6 端驱动 LED1 和蜂鸣器。
+基于 **PyTorch (`MobileNetV2DualHead`) → ONNX (`opset=11`) → ncnn + OpenCV + Qt5** 的跨平台单目桌面目标识别、平面测速与超速声光报警系统。支持在 **macOS / Windows + WSL2** 上使用模拟外设（Mock HAL）完成开发联调，在 **摩尔线程 vGPU (MUSA) / NVIDIA CUDA / Apple MPS** 上训练，并最终部署至 **i.MX6 实验箱（ARM Cortex-A9，ARMv7-a + NEON，Ubuntu 18.04）** 驱动 `/dev/ledtest` 与 `/dev/input/event1` 实机报警。
 
-**使用前提**　以下命令从完整项目的根目录执行。使用不同版本的脚本或应用时，先通过 `--help` 核对参数。训练与实机验收见 [PLAN.md](PLAN.md)。
+## 快速克隆
+
+```bash
+git clone https://github.com/KANYE-Shen/imx6-speed-detector.git
+cd imx6-speed-detector
+```
+
+**使用前提**　以下命令均从仓库根目录执行。训练方案、知识点映射与分阶段验收清单见 [PLAN.md](PLAN.md)。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -14,7 +21,68 @@
 | `third_party/` | 本地依赖源码、构建和安装目录 |
 | `data/`、`checkpoints/`、`eval_results/` | 本地数据、训练检查点和评估结果 |
 
-示例按 **4 类含背景** 配置。网络输入为 192×192，分类头判断类别，回归头定位前景。测速使用真实时间差、滑动窗口、静止死区和指数平滑。示例中每厘米对应 20 像素，报警阈值为 30 cm/s，换机位后须重新标定。
+示例按 **4 类含背景**（`0 背景`、`1 魔方`、`2 小车`、`3 水杯`）配置。网络输入固定为 `192×192×3` RGB，分类头输出类别 logits，回归头保留 `6×6` 空间特征输出归一化框 `(cx, cy, w, h)`。测速默认启用 `0.12s` 滑动时间窗、`15 px/s` 静止死区、EMA 指数平滑与连续 3 帧超阈值确认，默认比例尺 `20.0 px/cm`、报警阈值 `30.0 cm/s`（更换机位高度或分辨率后须重新标定）。
+
+---
+
+## 使用说明（界面操作、命令行参数与工具速查）
+
+### 1. Qt5 主界面操作说明
+
+程序启动后进入全汉化工控仪表界面（默认优先加载 `WenQuanYi Zen Hei` 中文字体，全程由 `QPainter` 抗锯齿渲染）：
+
+- **顶部标题栏 & 底部常驻状态栏**：双位置常驻显示两位完成者姓名与学号（`--members`），底部同时展示当前视频源、模型加载状态、实时帧率（`FPS`）与单帧 `ncnn` 推理耗时（`ms`）。
+- **左侧实时视频画布**：
+  - **检测框与中心点**：正常状态下为翠绿色边框，触发超速报警后变为加粗鲜红色边框，画面四周同步红色闪烁并弹出底部报警横幅。
+  - **运动轨迹线**：自动绘制最近 32 个有效采样点的渐变透明度轨迹折线；目标连续丢失达到阈值（默认 5 帧）或间隔超过 `0.5s` 时自动清空旧轨迹，防止目标重新入画产生瞬移伪高速。
+  - **目标浮动标签**：框上方实时显示 `<中文类别> <置信度%> | <当前速度 cm/s>`（例如 `魔方 94.2% | 26.8 cm/s`）。
+  - **缺模型/断流保护**：尚未导出 `model.param/bin` 或视频流断开时不会崩溃退出，画布中央直接给出中文修复引导并自动重连视频源。
+- **右侧测速与控制面板**：
+  - **当前速度 / 历史最大速度**：大字号实时显示 `cm/s`，副行同步显示 `px/s` 与当前识别目标信息。
+  - **报警阈值（`cm/s`）与平面比例尺（`px/cm`）**：支持运行中直接修改数值，立即生效。
+  - **启用测速滤波开关**：默认勾选（`0.12s滑窗 + 15px/s死区 + EMA + 连续3帧确认`）；取消勾选即刻切换为 **原始帧间差分 + 单帧超阈值触发**，方便直接录制实验报告消融对比数据。
+  - **调参按钮**：弹出高级实时调参窗口，支持在线微调 **滑动时间窗 (`0.001~0.5s`)**、**静止死区 (`px/s`)**、**EMA 平滑系数 (`0~1`)**、**连续超速确认帧数** 与 **丢帧重置帧数**。
+  - **外设状态分组框**：实时展示当前 HAL 模式（`Mock 模拟` / `i.MX6 实机`）、`LED1 (/dev/ledtest)` 常亮状态与 `蜂鸣器 (/dev/input/event1)` 200ms 间歇鸣叫脉冲状态。
+  - **重置最大速度 / 解除报警**：超速报警采用**锁存机制**（目标减速或移出画面后仍保持报警），点击该按钮可将历史最大速度清零、解除报警锁存并立即熄灭 LED1、停止蜂鸣器。
+  - **暂停 / 继续**：暂停画面采集与推理以方便截图记录（本地 `.mp4` 视频播放完毕后会自动循环回放）。
+
+### 2. C++ 主程序命令行参数速查表
+
+可执行文件路径：`./app/build/imx6_speed_detector`（查看帮助：`./app/build/imx6_speed_detector --help`）
+
+| 参数 | 默认值 | 取值范围 / 类型 | 说明 |
+| --- | --- | --- | --- |
+| `--source` | `0` | 整数索引 / `.mp4` 路径 / HTTP URL | 视频源：纯数字按本地摄像头索引打开，其余按视频文件或 `http://<ip>:8080/video` MJPEG 流打开 |
+| `--param` | `models/model.param` | 文件路径 | `ncnn` 模型结构文件路径 |
+| `--bin` | `models/model.bin` | 文件路径 | `ncnn` 模型权重文件路径 |
+| `--labels` | `models/labels_zh.txt` | 文件路径 | UTF-8 中文类别标签文件（第 0 行固定为 `背景`） |
+| `--members` | `"队员A 2023000001 \| 队员B 2023000002"` | 字符串 | 顶部与底部状态栏常驻显示的两位完成者姓名与学号 |
+| `--px-per-cm` | `20.0` | `1.0 ~ 500.0` | 桌面平面标定比例尺（每厘米对应的图像像素数） |
+| `--threshold` | `30.0` | `1.0 ~ 500.0` | 超速报警阈值（单位：`cm/s`） |
+| `--conf-thresh` | `0.45` | `0.0 ~ 1.0` | 前景目标检出置信度下限（低于该值或预测为第 0 类时视为无前景目标） |
+| `--threads` | `2` | 正整数 | `ncnn` 前向推理线程数（i.MX6 Cortex-A9 推荐设为 `2`） |
+| `--no-filter` | 未开启（默认开滤波） | 开关标志 | 启动时直接关闭滑窗/死区/EMA 滤波，使用原始帧间差分测速 |
+| `--real-hw` | ARMv7 默认启用 | 开关标志 | 强制启用 `Imx6HardwareHAL` 操作 `/dev/ledtest` 与 `/dev/input/event1`（与 `--mock-hw` 互斥） |
+| `--mock-hw` | x86_64 / arm64 默认启用 | 开关标志 | 强制启用 `MockHardwareHAL` 模拟外设状态（与 `--real-hw` 互斥） |
+
+### 3. Python 工具链与训练脚本速查表
+
+| 脚本 | 典型用法 | 核心功能说明 |
+| --- | --- | --- |
+| `tools/win_cam_bridge.py` | `python tools/win_cam_bridge.py --cam 0 --port 8080` | Windows 侧零 Flask 依赖读取摄像头，提供 `/` 网页预览与 `/video` MJPEG 流供 WSL2 拉取 |
+| `tools/collect_dataset.py` | `python3 tools/collect_dataset.py --source 0 --out-dir data/train` | 半自动采集标注：`1~9` 选前景类、`空格/c` 冻结画框、`s/回车` 保存 `.jpg+.json+.txt`、`0` 一键保存纯背景、`m` 开关帧差候选框、`t` 切换 `train/val/test` |
+| `train/model.py` | `python3 train/model.py` | 自检 `MobileNetV2DualHead` 输入输出维度、算子白名单与参数量（4 类共 `581,936` 参数，约 `2.22 MiB`） |
+| `train/train.py` | `python3 train/train.py --data-dir data --epochs 60 --device auto` | 自动识别 `musa`（摩尔线程）/ `cuda` / `mps` / `cpu` 训练；支持 `--synthetic-smoke` 无数据集内存冒烟测试 |
+| `tools/eval_metrics.py` | `python3 tools/eval_metrics.py --ckpt checkpoints/best.pt --data-dir data/test` | 输出整体准确率、各类别 Precision/Recall/F1、混淆矩阵、前景 `mIoU` 并将错例叠框图导出至 `eval_results/bad_cases/` |
+| `train/export_ncnn.py` | `python3 train/export_ncnn.py --ckpt checkpoints/best.pt --out-dir models` | 导出并校验 `opset=11` ONNX（支持 `--dummy` 随机权重冒烟），检测到 `onnx2ncnn` 时自动生成 `model.param` 与 `model.bin` |
+
+### 4. 自定义姓名学号、检测类别与平面比例尺
+
+1. **修改姓名与学号**：临时运行直接传 `--members "张三 20230001 | 李四 20230002"`；如需永久修改默认值，编辑 `app/src/main.cpp` 中 `parseOptions` 的 `members` 默认字符串后重新编译。
+2. **自定义检测物体类别**：编辑 `models/labels_zh.txt`（保持 UTF-8 无空行，**第 0 行必须固定为 `背景`**），采集数据后重新训练，并在导出命令中将 `--num-classes` 设为总行数。
+3. **标定平面比例尺 `px_per_cm`**：将一把已知长度 `L`（cm）的直尺平放在摄像头正下方的桌面运动平面上，在采集画面中量取直尺两端像素距离 `D`（px），则 `px_per_cm = D / L`（例如 `20 cm` 对应 `400 px` 时填入 `20.0`）。
+
+---
 
 ## ① Windows 摄像头推流至 WSL2
 
