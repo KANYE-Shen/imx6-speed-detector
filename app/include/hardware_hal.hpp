@@ -6,8 +6,9 @@
 struct HardwareState {
     std::string mode;
     bool ready = false;
-    bool led1_on = false;
+    bool leds_on = false;
     bool buzzer_on = false;
+    bool key1_ready = false;
     std::string last_error;
 };
 
@@ -17,6 +18,7 @@ public:
     virtual ~HardwareHAL() = default;
     virtual bool init() = 0;
     virtual void updateAlarm(bool alarm_active, std::int64_t now_ms) = 0;
+    virtual bool takeResetPress() { return false; }
     virtual void shutdown() = 0;
     virtual HardwareState state() const = 0;
 
@@ -25,7 +27,7 @@ public:
 
 protected:
     explicit HardwareHAL(const char* mode);
-    bool buzzerPhase(bool active, std::int64_t now_ms);
+    bool pulsePhase(bool active, std::int64_t now_ms);
     HardwareState state_;
 
 private:
@@ -49,12 +51,14 @@ public:
     ~Imx6HardwareHAL() override;
     bool init() override;
     void updateAlarm(bool alarm_active, std::int64_t now_ms) override;
+    bool takeResetPress() override;
     void shutdown() override;
     HardwareState state() const override { return state_; }
 
 private:
-    bool setLed(int index, bool on);
+    bool setLeds(bool on);
     bool setBuzzer(bool on);
     int led_fd_ = -1;
     int buzzer_fd_ = -1;
+    int keys_fd_ = -1;
 };

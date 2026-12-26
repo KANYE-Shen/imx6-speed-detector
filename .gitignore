@@ -10,6 +10,12 @@ cmake-build-*/
 *.exe
 imx6_speed_detector
 
+# 板端本地成员信息、启动锁与进程记录
+/.members.local
+/.board.lock
+/.board.pid
+/run.log
+
 # 第三方源码和本地安装目录
 third_party/
 

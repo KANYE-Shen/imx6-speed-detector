@@ -40,6 +40,7 @@ void SpeedTracker::resetMotion()
     trajectory_.clear();
     window_.clear();
     lost_frames_ = stationary_frames_ = over_thresh_streak_ = 0;
+    wait_for_slowdown_ = false;
     ema_px_s_ = 0.0;
     state_.speed_px_s = state_.speed_cm_s = 0.0;
     state_.alarm_instant = false;
@@ -47,6 +48,9 @@ void SpeedTracker::resetMotion()
 
 void SpeedTracker::clearAlarm()
 {
+    // Acknowledge this crossing, not the next one.
+    if (state_.alarm_latched && state_.speed_cm_s >= settings_.alarm_threshold_cm_s)
+        wait_for_slowdown_ = true;
     over_thresh_streak_ = 0;
     state_.alarm_instant = state_.alarm_latched = false;
 }
@@ -137,11 +141,12 @@ const SpeedState& SpeedTracker::update(double timestamp_sec, const DetectionResu
     state_.max_speed_px_s = std::max(state_.max_speed_px_s, state_.speed_px_s);
     state_.max_speed_cm_s = std::max(state_.max_speed_cm_s, state_.speed_cm_s);
     const int required = filtered ? settings_.confirm_frames : 1;
-    if (state_.speed_cm_s >= settings_.alarm_threshold_cm_s) {
+    if (state_.speed_cm_s < settings_.alarm_threshold_cm_s) {
+        wait_for_slowdown_ = false;
+        over_thresh_streak_ = 0;
+    } else if (!wait_for_slowdown_) {
         if (over_thresh_streak_ < required)
             ++over_thresh_streak_;
-    } else {
-        over_thresh_streak_ = 0;
     }
     state_.alarm_instant = over_thresh_streak_ >= required;
     if (state_.alarm_instant)

@@ -1,4 +1,5 @@
 #include "main_window.hpp"
+#include "live_tracker.hpp"
 
 #include <QCheckBox>
 #include <QCloseEvent>
@@ -157,10 +158,10 @@ private:
         return !stopping_;
     }
 
-    void publish(FramePacket packet, const Detector& detector)
+    void publish(FramePacket packet, const Detector& detector, const LiveTracker* live = nullptr)
     {
-        packet.model_loaded = detector.isLoaded();
-        packet.model_error = QString::fromStdString(detector.lastError());
+        packet.model_loaded = live ? live->ready() : detector.isLoaded();
+        packet.model_error = QString::fromStdString(live ? live->error() : detector.lastError());
         std::lock_guard<std::mutex> lock(mutex_);
         pending_ = std::move(packet);
     }
@@ -197,6 +198,11 @@ private:
         const bool camera = !source.empty() && source.find_first_not_of("0123456789") == std::string::npos;
         const bool stream = source.find("://") != std::string::npos;
         const bool file = !camera && !stream;
+        std::unique_ptr<LiveTracker> live;
+        if (camera && options_.live_track) {
+            cv::setNumThreads(1);
+            live = std::make_unique<LiveTracker>(detector);
+        }
         cv::VideoCapture capture;
         auto deadline = Clock::now();
         bool reset = true;
@@ -249,7 +255,8 @@ private:
                     if (packet.image.isNull()) {
                         packet.source_message = "视频像素格式不受支持，请使用灰度、BGR 或 BGRA 视频";
                     } else {
-                        packet.detection = detector.detect(frame);
+                        packet.detection = live ? live->step(frame, packet.timestamp, packet.discontinuity)
+                                                : detector.detect(frame);
                         if (packet.detection.has_target) {
                             packet.target = QString::fromStdString(detector.label(packet.detection.class_id))
                                 + " " + decimal(packet.detection.confidence * 100.0) + "%";
@@ -265,7 +272,7 @@ private:
                 packet.discontinuity = true;
                 deadline = Clock::now() + std::chrono::seconds(1);
             }
-            publish(std::move(packet), detector);
+            publish(std::move(packet), detector, live.get());
         }
         capture.release();
     }
@@ -428,6 +435,8 @@ MainWindow::~MainWindow()
 void MainWindow::buildUi()
 {
     setWindowTitle("智能目标测速与超速报警系统");
+    auto* screen = QGuiApplication::primaryScreen();
+    compact_ = screen && screen->geometry().height() <= 540;
     setStyleSheet(R"QSS(
         QMainWindow, QWidget#root, QScrollArea, QDialog { background:#09121e; color:#eff6ff; }
         QLabel, QGroupBox, QCheckBox { color:#e2effb; background:transparent; }
@@ -458,23 +467,43 @@ void MainWindow::buildUi()
         QScrollBar::handle:vertical { background:#41607c; min-height:30px; border-radius:4px; }
     )QSS");
 
+    if (compact_) {
+        setStyleSheet(styleSheet() + R"QSS(
+            QLabel#title { font-size:18px; }
+            QLabel#current { font-size:32px; }
+            QLabel#members { color:#e2effb; font-size:14px; }
+            QDoubleSpinBox, QSpinBox { min-height:22px; padding:3px 5px; }
+            QPushButton { min-height:28px; padding:0 8px; }
+            QGroupBox { margin-top:7px; padding-top:5px; }
+            QLabel#device { font-size:13px; }
+        )QSS");
+    }
     auto* root = new QWidget;
     root->setObjectName("root");
     setCentralWidget(root);
     auto* layout = new QVBoxLayout(root);
-    layout->setContentsMargins(12, 8, 12, 8);
-    layout->setSpacing(8);
+    if (compact_)
+        layout->setContentsMargins(7, 4, 7, 4);
+    else
+        layout->setContentsMargins(12, 8, 12, 8);
+    layout->setSpacing(compact_ ? 4 : 8);
     auto* header = new QHBoxLayout;
     header->addWidget(makeLabel(windowTitle(), "title"));
     header->addStretch();
     auto* members = makeLabel("完成者  " + options_.members, "members");
-    members->setWordWrap(true);
+    members->setWordWrap(!compact_);
     members->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     header->addWidget(members);
+    if (compact_) {
+        auto* exit = new QPushButton("退出");
+        connect(exit, &QPushButton::clicked, this, &QWidget::close);
+        header->addSpacing(5);
+        header->addWidget(exit);
+    }
     layout->addLayout(header);
 
     auto* body = new QHBoxLayout;
-    body->setSpacing(10);
+    body->setSpacing(compact_ ? 6 : 10);
     layout->addLayout(body, 1);
     canvas_ = new VideoCanvasWidget(tracker_);
     body->addWidget(canvas_, 1);
@@ -482,14 +511,20 @@ void MainWindow::buildUi()
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setFixedWidth(362);
+    scroll->setFixedWidth(compact_ ? 302 : 362);
     auto* panel = new QWidget;
     panel->setObjectName("panel");
     auto* controls = new QVBoxLayout(panel);
-    controls->setContentsMargins(12, 9, 12, 10);
-    controls->setSpacing(6);
+    if (compact_)
+        controls->setContentsMargins(9, 4, 9, 5);
+    else
+        controls->setContentsMargins(12, 9, 12, 10);
+    controls->setSpacing(compact_ ? 3 : 6);
     scroll->setWidget(panel);
-    body->addWidget(scroll);
+    auto* side = new QVBoxLayout;
+    side->setSpacing(4);
+    side->addWidget(scroll, 1);
+    body->addLayout(side);
 
     auto* speed_row = new QHBoxLayout;
     speed_row->addWidget(makeLabel("当前速度"));
@@ -509,7 +544,7 @@ void MainWindow::buildUi()
     controls->addLayout(max_row);
     alarm_ = makeLabel("", "alarm");
     alarm_->setAlignment(Qt::AlignCenter);
-    alarm_->setMinimumHeight(34);
+    alarm_->setMinimumHeight(compact_ ? 28 : 34);
     controls->addWidget(alarm_);
 
     auto* fields = new QGridLayout;
@@ -582,8 +617,11 @@ void MainWindow::buildUi()
 
     auto* devices = new QGroupBox("外设状态");
     auto* device_grid = new QGridLayout(devices);
-    device_grid->setContentsMargins(10, 12, 10, 8);
-    device_grid->setVerticalSpacing(5);
+    if (compact_)
+        device_grid->setContentsMargins(7, 8, 7, 4);
+    else
+        device_grid->setContentsMargins(10, 12, 10, 8);
+    device_grid->setVerticalSpacing(compact_ ? 1 : 5);
     auto addDevice = [device_grid](int row, const QString& name) {
         auto* value = makeLabel("", "device");
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -591,9 +629,9 @@ void MainWindow::buildUi()
         device_grid->addWidget(value, row, 1);
         return value;
     };
-    hardware_ = addDevice(0, "HAL 模式");
-    led_ = addDevice(1, "LED1  /dev/ledtest");
-    buzzer_ = addDevice(2, "蜂鸣器  /dev/input/event1");
+    hardware_ = addDevice(0, compact_ ? "硬件模式" : "HAL 模式");
+    led_ = addDevice(1, compact_ ? "LED1–4" : "LED1–4  /dev/ledtest");
+    buzzer_ = addDevice(2, compact_ ? "蜂鸣器" : "蜂鸣器  /dev/input/event1");
     error_ = makeLabel("", "deviceError");
     error_->setWordWrap(true);
     error_->setStyleSheet("color:#ffac78;");
@@ -601,17 +639,22 @@ void MainWindow::buildUi()
     controls->addWidget(devices);
     controls->addStretch();
     auto* actions = new QHBoxLayout;
-    auto* reset = new QPushButton("重置最大速度 / 解除报警");
+    auto* reset = new QPushButton(hw_->state().key1_ready
+        ? "重置峰值 / 解除报警  ·  KEY1" : "重置最大速度 / 解除报警");
     reset->setObjectName("reset");
     pause_ = new QPushButton("暂停");
     actions->addWidget(reset, 1);
     actions->addWidget(pause_);
-    controls->addLayout(actions);
+    if (compact_)
+        side->addLayout(actions);
+    else
+        controls->addLayout(actions);
 
     auto* status = statusBar();
     status->setSizeGripEnabled(false);
-    status->addPermanentWidget(makeLabel("完成者  " + options_.members));
-    auto* source = makeLabel("视频源  " + options_.source);
+    if (!compact_)
+        status->addPermanentWidget(makeLabel("完成者  " + options_.members));
+    auto* source = makeLabel((options_.live_track ? "USB 摄像头  /dev/video" : "视频源  ") + options_.source);
     source->setToolTip(options_.source);
     source->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     source->setMinimumWidth(70);
@@ -642,15 +685,11 @@ void MainWindow::buildUi()
     for (auto* spin : {confirm, lost})
         connect(spin, static_cast<CountChanged>(&QSpinBox::valueChanged), this, applySettings);
     connect(filter_, &QCheckBox::toggled, this, applySettings);
-    connect(reset, &QPushButton::clicked, this, [this] {
-        tracker_.resetMaxAndClearAlarm();
-        hw_->updateAlarm(false, clock_.elapsed());
-        updateHardware();
-        updateReadings();
-        canvas_->update();
-    });
+    connect(reset, &QPushButton::clicked, this, [this] { acknowledge(false); });
     connect(pause_, &QPushButton::clicked, this, &MainWindow::togglePause);
-    if (QScreen* screen = QGuiApplication::primaryScreen()) {
+    if (compact_) {
+        setWindowState(windowState() | Qt::WindowFullScreen);
+    } else if (screen) {
         const QSize available = screen->availableGeometry().size();
         resize(QSize(1280, 720).boundedTo(available));
         if (available.height() <= 720)
@@ -660,12 +699,32 @@ void MainWindow::buildUi()
     }
 }
 
+void MainWindow::acknowledge(bool by_key)
+{
+    const auto now = clock_.elapsed();
+    const auto previous = tracker_.state();
+    tracker_.resetMaxAndClearAlarm();
+    hw_->updateAlarm(false, now);
+    key_notice_until_ = by_key ? now + 3000 : 0;
+    std::clog << "[reset] " << (by_key ? "KEY1" : "screen")
+              << " alarm=" << previous.alarm_latched << " peak=" << previous.max_speed_cm_s
+              << " LEDs=" << hw_->state().leds_on << " buzzer=" << hw_->state().buzzer_on << '\n';
+    updateHardware();
+    updateReadings();
+    canvas_->update();
+}
+
 void MainWindow::tick()
 {
     if (stopped_)
         return;
     const qint64 now = clock_.elapsed();
     bool refresh = false;
+    const bool was_latched = tracker_.state().alarm_latched;
+    if (key_notice_until_ && now >= key_notice_until_) {
+        key_notice_until_ = 0;
+        refresh = true;
+    }
     if (!paused_ && worker_->take(canvas_->frame)) {
         const auto& packet = canvas_->frame;
         canvas_->waiting = false;
@@ -705,8 +764,17 @@ void MainWindow::tick()
     }
 
     // The alarm clock runs independently of inference and remains live on pause.
+    if (hw_->takeResetPress())
+        acknowledge(true);
     const bool alarm = tracker_.state().alarm_latched;
     hw_->updateAlarm(alarm, now);
+    if (alarm && !was_latched) {
+        key_notice_until_ = 0;
+        std::clog << "[alarm] cm/s=" << tracker_.state().speed_cm_s
+                  << " threshold=" << tracker_.settings().alarm_threshold_cm_s
+                  << " LEDs=" << hw_->state().leds_on << " buzzer=" << hw_->state().buzzer_on
+                  << " ready=" << hw_->state().ready << '\n';
+    }
     updateHardware();
     const bool flash = alarm && (now / 300) % 2 == 0;
     if (refresh)
@@ -725,7 +793,8 @@ void MainWindow::updateReadings()
     const QString target = packet.detection.has_target ? packet.target : QStringLiteral("未检测到目标");
     detail_->setText(decimal(speed.speed_px_s) + " px/s     |     " + target);
     peak_->setText(decimal(speed.max_speed_cm_s) + " cm/s  /  " + decimal(speed.max_speed_px_s) + " px/s");
-    const QString alarm_text = speed.alarm_latched ? "超速报警已触发！" : "运行正常";
+    const QString alarm_text = speed.alarm_latched ? "超速报警已触发！" :
+        (key_notice_until_ ? "KEY1 已复位 · 峰值清零" : "运行正常");
     if (alarm_->text() != alarm_text) {
         alarm_->setText(alarm_text);
         alarm_->setStyleSheet(speed.alarm_latched
@@ -734,12 +803,14 @@ void MainWindow::updateReadings()
         current_->setStyleSheet(speed.alarm_latched ? "color:#ff6276;" : "color:#4df1bd;");
     }
     const auto& settings = tracker_.settings();
-    filter_->setText(QStringLiteral("启用测速滤波 (%1s滑窗 + %2px/s死区 + EMA)")
+    filter_->setText((compact_ ? QStringLiteral("测速滤波  %1s · %2px/s · EMA")
+                               : QStringLiteral("启用测速滤波 (%1s滑窗 + %2px/s死区 + EMA)"))
         .arg(settings.window_sec, 0, 'g', 4).arg(settings.deadzone_px_s, 0, 'g', 5));
-    mode_->setText(settings.filter_enabled
-        ? QStringLiteral("平滑测速  ·  连续 %1 帧超阈值报警").arg(settings.confirm_frames)
-        : QStringLiteral("原始帧间差分  ·  单帧超阈值报警"));
-    canvas_->performance = decimal(fps_) + " FPS   |   推理 " +
+    mode_->setText(!settings.filter_enabled ? QStringLiteral("帧间差分  ·  达阈值即报警") :
+        (settings.confirm_frames == 1 ? QStringLiteral("平滑测速  ·  达阈值即报警") :
+         QStringLiteral("平滑测速  ·  连续 %1 帧达标报警").arg(settings.confirm_frames)));
+    canvas_->performance = (options_.live_track ? QStringLiteral("跟踪 ") : QString()) +
+        decimal(fps_) + " FPS   |   推理 " +
         (packet.model_loaded && !packet.image.isNull() && packet.source_message.isEmpty()
             ? decimal(packet.detection.infer_ms) + " ms" : QStringLiteral("不可用"));
     performance_->setText(canvas_->performance);
@@ -750,9 +821,9 @@ void MainWindow::updateHardware()
     const HardwareState state = hw_->state();
     indicator(hardware_, QString::fromStdString(state.mode) + (state.ready ? " · 就绪" : " · 未就绪"),
               state.ready);
-    indicator(led_, !state.ready ? "未知" : (state.led1_on ? "● 常亮" : "○ 熄灭"),
-              state.ready && state.led1_on);
-    indicator(buzzer_, !state.ready ? "未知" : (state.buzzer_on ? "● 200ms鸣叫中" : "○ 静音"),
+    indicator(led_, !state.ready ? "未知" : (state.leds_on ? "● ● ● ●  全亮" : "○ ○ ○ ○  全灭"),
+              state.ready && state.leds_on);
+    indicator(buzzer_, !state.ready ? "未知" : (state.buzzer_on ? "● 鸣叫中" : "○ 静音"),
               state.ready && state.buzzer_on);
     const QString message = QString::fromStdString(state.last_error);
     if (error_->text() != message)

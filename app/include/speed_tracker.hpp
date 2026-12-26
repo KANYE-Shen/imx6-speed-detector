@@ -10,7 +10,7 @@ struct TrackerSettings {
     double window_sec = 0.12;
     double deadzone_px_s = 15.0;
     double ema_alpha = 0.35;
-    int confirm_frames = 3;
+    int confirm_frames = 1;
     int max_lost_frames = 5;
     bool filter_enabled = true;
 };
@@ -53,4 +53,5 @@ private:
     int lost_frames_ = 0;
     int stationary_frames_ = 0;
     int over_thresh_streak_ = 0;
+    bool wait_for_slowdown_ = false;
 };

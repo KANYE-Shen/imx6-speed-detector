@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <glob.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -16,6 +18,28 @@ std::string deviceError(const char* action, int error)
 {
     return std::string(action) + "失败，" + std::strerror(error);
 }
+
+// The faceplate KEY1 is KEY_HOME (102), not KEY_1. Only open gpio-keys.
+int openBoardKeys()
+{
+    glob_t paths{};
+    int fd = -1;
+    if (::glob("/sys/class/input/event*", 0, nullptr, &paths) == 0) {
+        for (size_t i = 0; i < paths.gl_pathc && fd < 0; ++i) {
+            const std::string path(paths.gl_pathv[i]);
+            std::ifstream file(path + "/device/name");
+            std::string name;
+            if (!std::getline(file, name) || name != "gpio-keys")
+                continue;
+            const auto node = "/dev/input" + path.substr(path.rfind('/'));
+            fd = ::open(node.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd >= 0)
+                std::clog << "[KEY1] " << node << " gpio-keys KEY_HOME=102\n";
+        }
+    }
+    ::globfree(&paths);
+    return fd;
+}
 }
 #endif
 
@@ -24,7 +48,7 @@ HardwareHAL::HardwareHAL(const char* mode)
     state_.mode = mode;
 }
 
-bool HardwareHAL::buzzerPhase(bool active, std::int64_t now_ms)
+bool HardwareHAL::pulsePhase(bool active, std::int64_t now_ms)
 {
     if (!active_ || now_ms < started_ms_)
         started_ms_ = now_ms;
@@ -38,7 +62,7 @@ MockHardwareHAL::~MockHardwareHAL() { shutdown(); }
 bool MockHardwareHAL::init()
 {
     if (!state_.ready)
-        std::clog << "[模拟外设] 已就绪，LED1 熄灭，蜂鸣器静音\n";
+        std::clog << "[模拟外设] 已就绪，LED1–4 熄灭，蜂鸣器静音\n";
     state_.ready = true;
     return true;
 }
@@ -47,14 +71,7 @@ void MockHardwareHAL::updateAlarm(bool alarm_active, std::int64_t now_ms)
 {
     if (!state_.ready)
         return;
-    // Log transitions of the alarm only. The panel shows every pulse.
-    if (state_.led1_on != alarm_active) {
-        std::clog << (alarm_active
-            ? "[模拟外设] 超速，LED1 常亮，蜂鸣器每 200 ms 切换\n"
-            : "[模拟外设] 报警解除，LED1 熄灭，蜂鸣器静音\n");
-    }
-    state_.led1_on = alarm_active;
-    state_.buzzer_on = buzzerPhase(alarm_active, now_ms);
+    state_.leds_on = state_.buzzer_on = pulsePhase(alarm_active, now_ms);
 }
 
 void MockHardwareHAL::shutdown()
@@ -84,13 +101,16 @@ bool Imx6HardwareHAL::init()
     bool ok = led_fd_ >= 0 && buzzer_fd_ >= 0;
     if (ok) {
         ok = setBuzzer(false);
-        for (int idx = 0; idx < 4; ++idx)
-            ok = setLed(idx, false) && ok;
+        ok = setLeds(false) && ok;
     }
     if (!ok) {
         shutdown();
         return false;
     }
+    keys_fd_ = openBoardKeys();
+    state_.key1_ready = keys_fd_ >= 0;
+    if (!state_.key1_ready)
+        std::cerr << "[KEY1] 未找到可读的 gpio-keys，请使用界面按钮消警\n";
     state_.ready = true;
     return true;
 #else
@@ -99,22 +119,50 @@ bool Imx6HardwareHAL::init()
 #endif
 }
 
-bool Imx6HardwareHAL::setLed(int index, bool on)
+bool Imx6HardwareHAL::takeResetPress()
 {
 #ifdef __linux__
-    int result;
-    do {
-        result = ::ioctl(led_fd_, on ? 1UL : 0UL, index);
-    } while (result < 0 && errno == EINTR);
-    if (result < 0) {
-        state_.last_error = deviceError("控制 /dev/ledtest ", errno);
-        return false;
+    bool pressed = false;
+    while (keys_fd_ >= 0) {
+        input_event ev{};
+        const ssize_t count = ::read(keys_fd_, &ev, sizeof(ev));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (count != sizeof(ev)) {
+            ::close(keys_fd_);
+            keys_fd_ = -1;
+            state_.key1_ready = false;
+            break;
+        }
+        if (ev.type == EV_KEY && ev.code == KEY_HOME && ev.value == 1)
+            pressed = true; // ignore release and auto-repeat
     }
-    if (index == 0)
-        state_.led1_on = on;
-    return true;
+    return pressed;
 #else
-    (void)index;
+    return false;
+#endif
+}
+
+bool Imx6HardwareHAL::setLeds(bool on)
+{
+#ifdef __linux__
+    bool ok = true;
+    for (int index = 0; index < 4; ++index) {
+        int result;
+        do {
+            result = ::ioctl(led_fd_, on ? 1UL : 0UL, index);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0) {
+            state_.last_error = deviceError("控制 /dev/ledtest ", errno);
+            ok = false; // still address the remaining LEDs on shutdown
+        }
+    }
+    if (ok)
+        state_.leds_on = on;
+    return ok;
+#else
     (void)on;
     return false;
 #endif
@@ -156,9 +204,9 @@ void Imx6HardwareHAL::updateAlarm(bool alarm_active, std::int64_t now_ms)
 {
     if (!state_.ready)
         return;
-    const bool buzz = buzzerPhase(alarm_active, now_ms);
-    if ((state_.led1_on != alarm_active && !setLed(0, alarm_active)) ||
-        (state_.buzzer_on != buzz && !setBuzzer(buzz))) {
+    const bool pulse = pulsePhase(alarm_active, now_ms);
+    if ((state_.leds_on != pulse && !setLeds(pulse)) ||
+        (state_.buzzer_on != pulse && !setBuzzer(pulse))) {
         // A failed write leaves hardware state uncertain. Force both outputs off.
         shutdown();
     }
@@ -167,15 +215,15 @@ void Imx6HardwareHAL::updateAlarm(bool alarm_active, std::int64_t now_ms)
 void Imx6HardwareHAL::shutdown()
 {
     state_.ready = false;
-    buzzerPhase(false, 0);
+    pulsePhase(false, 0);
 #ifdef __linux__
     // Never use the cached output state to skip a safety write.
     if (buzzer_fd_ >= 0)
         setBuzzer(false);
-    if (led_fd_ >= 0) {
-        for (int idx = 0; idx < 4; ++idx)
-            setLed(idx, false);
-    }
+    if (led_fd_ >= 0)
+        setLeds(false);
+    if (keys_fd_ >= 0)
+        ::close(keys_fd_);
     if (buzzer_fd_ >= 0)
         ::close(buzzer_fd_);
     if (led_fd_ >= 0)
@@ -183,4 +231,6 @@ void Imx6HardwareHAL::shutdown()
 #endif
     buzzer_fd_ = -1;
     led_fd_ = -1;
+    keys_fd_ = -1;
+    state_.key1_ready = false;
 }

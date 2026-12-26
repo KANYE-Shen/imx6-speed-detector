@@ -4,6 +4,7 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QFile>
 #include <QFont>
 #include <QFontDatabase>
 #include <QStringList>
@@ -51,13 +52,14 @@ bool parseOptions(QApplication& app, AppOptions& options, bool& real_hw)
     parser.addOption(QCommandLineOption("param", "ncnn 模型结构文件。", "路径", "models/model.param"));
     parser.addOption(QCommandLineOption("bin", "ncnn 模型权重文件。", "路径", "models/model.bin"));
     parser.addOption(QCommandLineOption("labels", "UTF-8 中文类别文件。", "路径", "models/labels_zh.txt"));
-    parser.addOption(QCommandLineOption("members", "两位完成者的姓名和学号。", "文本",
-                                        "队员A 2023000001 | 队员B 2023000002"));
+    parser.addOption(QCommandLineOption("members", "完成者姓名和学号，优先于 .members.local。", "文本",
+                                        QStringLiteral("未设置（--members）")));
     parser.addOption(QCommandLineOption("px-per-cm", "平面比例尺，1 至 500 px/cm。", "数值", "20.0"));
     parser.addOption(QCommandLineOption("threshold", "报警阈值，1 至 500 cm/s。", "数值", "30.0"));
     parser.addOption(QCommandLineOption("conf-thresh", "前景置信度阈值，0 至 1。", "数值", "0.45"));
     parser.addOption(QCommandLineOption("threads", "ncnn 推理线程数，正整数。", "整数", "2"));
     parser.addOption(QCommandLineOption("no-filter", "关闭滤波，使用原始帧间差分测速。"));
+    parser.addOption(QCommandLineOption("live-track", "USB 摄像头异步识别，帧间跟踪测速。"));
     parser.addOption(QCommandLineOption("real-hw", "强制使用 i.MX6 实机外设。"));
     parser.addOption(QCommandLineOption("mock-hw", "强制使用模拟外设。"));
     if (!parser.parse(app.arguments())) {
@@ -73,10 +75,19 @@ bool parseOptions(QApplication& app, AppOptions& options, bool& real_hw)
     }
 
     options.source = parser.value("source").trimmed();
+    options.live_track = parser.isSet("live-track");
     options.param = parser.value("param");
     options.bin = parser.value("bin");
     options.labels = parser.value("labels");
     options.members = parser.value("members").trimmed();
+    QFile membersFile(QStringLiteral(".members.local"));
+    if (!parser.isSet("members") && membersFile.exists()) {
+        if (!membersFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            std::cerr << "无法读取 .members.local：" << membersFile.errorString().toStdString() << '\n';
+            return false;
+        }
+        options.members = QString::fromUtf8(membersFile.readLine()).trimmed();
+    }
     options.tracking.filter_enabled = !parser.isSet("no-filter");
     real_hw = parser.isSet("real-hw") || (!parser.isSet("mock-hw") && DEFAULT_USE_IMX6_HW);
     bool valid = false;

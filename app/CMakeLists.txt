@@ -28,6 +28,8 @@ add_executable(imx6_speed_detector
     include/speed_tracker.hpp
     include/hardware_hal.hpp
     include/main_window.hpp
+    include/live_tracker.hpp
+    src/live_tracker.cpp
     src/detector.cpp
     src/speed_tracker.cpp
     src/hardware_hal.cpp
@@ -83,4 +85,13 @@ endif()
 target_link_libraries(imx6_speed_detector PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(imx6_speed_detector PRIVATE pthread)
+endif()
+
+option(BUILD_TESTING "Build the hardware-free alarm regression test" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(alarm_test ../tests/alarm_test.cpp src/speed_tracker.cpp src/hardware_hal.cpp)
+    set_target_properties(alarm_test PROPERTIES AUTOMOC OFF)
+    target_include_directories(alarm_test PRIVATE include ${OpenCV_INCLUDE_DIRS})
+    add_test(NAME alarm_test COMMAND alarm_test)
 endif()

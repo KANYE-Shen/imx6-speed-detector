@@ -27,6 +27,7 @@ struct AppOptions {
     TrackerSettings tracking;
     float conf_threshold = 0.45f;
     int threads = 2;
+    bool live_track = false;
 };
 
 class MainWindow final : public QMainWindow {
@@ -45,6 +46,7 @@ private:
     void tick();
     void updateReadings();
     void updateHardware();
+    void acknowledge(bool by_key);
     void togglePause();
     void stop();
 
@@ -56,10 +58,12 @@ private:
     QElapsedTimer clock_;
     qint64 fps_start_ = 0;
     qint64 last_frame_ = -1;
+    qint64 key_notice_until_ = 0;
     int frames_ = 0;
     double fps_ = 0.0;
     bool paused_ = false;
     bool stopped_ = false;
+    bool compact_ = false;
     VideoCanvasWidget* canvas_ = nullptr;
     QLabel* current_ = nullptr;
     QLabel* detail_ = nullptr;
